@@ -1,19 +1,60 @@
 # ENSF 612 Group 9: Scalable movie recommendation on MovieLens 20M
 
-Shared foundation for the project: data checks and cleaning, the two time splits, the common
-evaluation and the popularity baseline. The four other methods (exact user-kNN, MinHash-LSH,
-Monte Carlo PPR, ALS) plug into the same pipeline through one function, described in Section 6.
+We compare five top-10 recommenders on MovieLens 20M (20,000,263 ratings, 138,493 users) on Spark:
+a popularity baseline, exact user-kNN, MinHash-LSH user-kNN, Monte Carlo personalized PageRank (PPR)
+and implicit ALS. All five use the same cleaning, splits and evaluation. We measure accuracy
+(Precision/Recall/NDCG@10 with bootstrap intervals), approximation quality and scalability (time
+against users and cores, shuffle volume and memory).
 
-## 1. Setup
+- Final report: [`report/report.pdf`](report/report.pdf) (source: `report/report.md`)
+- Result tables: `reports/results.md`; every run's metrics: `results/<method>/<split>/<run>/metrics.json`
+
+Group members: Vineeth Donthamsetty, Godfred Nanoa, Iruobe Akpatason, Ravan Maharramli.
+
+## 1. Required packages
+
+| Package | Version | Used for |
+|---|---|---|
+| Python | 3.10 or newer (3.11 on Windows) | everything |
+| Java | 17 or 21 | runtime for Spark |
+| pyspark | 4.0.1 | Spark SQL, DataFrames, `mapPartitions`, broadcast; MLlib ALS |
+| numpy | >= 1.24 | sparse rows, MinHash, random walks, top-k |
+| scipy | >= 1.10 | sparse matrices for exact PPR (`tools/ppr_exact.py`) |
+| matplotlib | >= 3.7 | figures |
+| pytest | >= 7 | tests |
+
+All are in `requirements.txt`. The data (`ml-20m.zip`) is not in the repository; see Section 3.
+
+## 2. What we developed and what comes from libraries
+
+**From existing libraries:**
+- Spark (PySpark 4.0.1): the execution engine, DataFrames, Parquet I/O, joins and window functions.
+- Spark MLlib `ALS`: the matrix factorisation itself (training). We wrote the tuning, the scoring of
+  all users in batches and the top-k selection around it (`src/methods/als.py`).
+- NumPy and SciPy: array and sparse-matrix operations.
+
+**Developed by the group** (everything else in `src/` and `tools/`):
+- Data checks, cleaning and dense ids (`src/ingest.py`); the `user_time` and `global_time` splits and
+  nested pilot samples (`src/split.py`).
+- The evaluation: Precision/Recall/NDCG@10, coverage, bootstrap intervals (`src/evaluate.py`) and paired
+  bootstrap comparisons (`tools/compare.py`).
+- Popularity, exact user-kNN, MinHash-LSH with banding and exact verification, and Monte Carlo PPR with
+  the RP3beta penalty (`src/methods/`), with the shared batching, broadcast index and top-k code
+  (`src/methods/_shared.py`). None of these use a library implementation.
+- Exact PPR by power iteration (`tools/ppr_exact.py`), LSH neighbour recall (`tools/lsh_recall.py`),
+  the scalability runs, growth fits and break-even sizes (`tools/scale.py`, `tools/growth.py`), and
+  shuffle and memory measurement through the Spark REST API (`tools/sysmetrics.py`).
+- Tests (`tests/`) and the scripts that build the tables and figures.
+
+## 3. Setup and data
 
 You need Python 3.10 or newer (exactly 3.11 on Windows), Java 17 or 21, and about 10 GB of free disk space.
-Group members: follow your task file instead (Section 8); it walks through all of this.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python -m pytest -q                # 17 tests, about 4 minutes; checks that Spark runs on your machine
+python -m pytest -q                # 17 tests, a few minutes; checks that Spark runs on your machine
 ```
 
 **Windows: use Python 3.11.** With Python 3.12 or newer, every PySpark 4.0.x step that runs
@@ -31,66 +72,106 @@ not affected.
 
 **Memory.** The scripts start Spark with an 8 GB heap. On an 8 GB laptop add `--driver-memory 5g`.
 
-## 2. Data
+**Data.** Download `ml-20m.zip` from <https://grouplens.org/datasets/movielens/20m/> and unzip it so
+that `data/raw/ml-20m/ratings.csv` and `data/raw/ml-20m/movies.csv` exist. The GroupLens licence asks
+each user to download the data from them, so it is not committed.
 
-Download `ml-20m.zip` from <https://grouplens.org/datasets/movielens/20m/> and unzip it so that
-`data/raw/ml-20m/ratings.csv` and `data/raw/ml-20m/movies.csv` exist. The GroupLens README asks
-each user to download the data from them, so every member downloads it and nobody commits it.
+## 4. Running the code
 
-## 3. Run the pipeline
+Run from the project root, in this order.
 
-Run from the project root, in this order:
+**Prepare the data** (about 5 minutes):
 
 ```bash
-python -m src.ingest                 # step 2: checks, cleaning, dense ids, data profile
-python -m src.split                  # step 3: user_time and global_time splits + 10% pilots
-python -m src.run --method popularity --split user_time_10pct --stage val    # quick check
-python -m src.run --method popularity --split user_time --stage test
-python -m src.run --method popularity --split global_time --stage test
+python -m src.ingest      # checks, cleaning, dense ids, reports/data_profile.md and data_quality.json
+python -m src.split       # user_time and global_time splits, 10% pilot samples, reports/split_stats.md
 ```
 
-To try everything in about two minutes without the real data:
+**One run** of any method on any split and stage:
+
+```bash
+python -m src.run --method <popularity|knn|lsh|ppr|als> --split <user_time|global_time|user_time_10pct|global_time_10pct> \
+                  --stage <val|test> [--param key=value ...] [--cores N] [--driver-memory 8g]
+```
+
+Results go to `results/<method>/<split>/<stage>[__tag]/` (recommendations, per-user metrics, `metrics.json`).
+
+**Final test results** (Table 2 of the report), with the parameters in `tools/chosen.json`:
+
+```bash
+python tools/member.py test <method>                 # test stage on user_time and global_time
+python tools/rebuild_summary.py && python tools/summarize.py && python tools/verify_results.py
+python tools/compare.py results/als/user_time/test results/knn/user_time/test   # paired bootstrap
+```
+
+**Approximation quality (RQ2):**
+
+```bash
+python tools/lsh_recall.py --split user_time --n-hashes 256 --bands 128 --similarity cosine --n-neighbours 100 --users 2000
+python tools/ppr_exact.py                            # Monte Carlo vs exact PPR, 2,000 users, W = 100 to 2,500
+```
+
+**Scalability (RQ3)** on the `user_time` validation stage (the test part is never used here):
+
+```bash
+python tools/scale.py --driver-memory 14g            # 30 runs: 10/25/50/100% users on 4 cores, 25% on 1/2/4 cores
+python tools/growth.py && python tools/plots.py      # growth exponents, break-even, figures
+python tools/sysmetrics.py --driver-memory 14g       # shuffle bytes and peak memory per run
+python tools/fill_report.py                          # writes the RQ2/RQ3 numbers into report/report.md
+```
+
+**Quick check without the real data** (about two minutes):
 
 ```bash
 python tools/make_synthetic.py --out data/raw/synthetic --dirty
 python -m src.ingest --raw data/raw/synthetic
 ```
 
-The synthetic data overwrites `data/processed`, so run `python -m src.ingest` and
-`python -m src.split` again on the real data afterwards.
+The synthetic data overwrites `data/processed`, so run `python -m src.ingest` and `python -m src.split`
+again on the real data afterwards.
 
-## 4. Layout and outputs
+## 5. Experimental configuration
 
-```
-src/common.py          constants (like threshold, split sizes, k, seed), paths, Spark session, user_sample
-src/ingest.py          raw CSV -> data/processed/{ratings,users,movies}
-src/split.py           data/processed/ratings -> data/splits/<split>/{train,val,test}
-src/evaluate.py        ground truth, Precision/Recall/NDCG@k, coverage, bootstrap intervals
-src/run.py             runs any method on a split and stage, then evaluates it
-src/methods/           one file per method: popularity, knn, lsh, ppr, als (+ _template.py);
-                       _shared.py holds the numpy index, batching and top-k code the last four share
-tools/run.ps1          Windows helper: sets JAVA_HOME/HADOOP_HOME and logs a run to logs\<name>.log
-tools/make_synthetic.py  fake data in the ml-20m format, for testing
-tools/member.py        group workflow: check / pilot / test / push for one member (Section 8)
-tools/rebuild_summary.py, verify_results.py, summarize.py, compare.py   tables and checks for the report
-tools/growth.py        RQ3: growth exponents, break-even size and 10x prediction from the scale runs
-tools/ppr_exact.py     RQ2: Monte Carlo PPR against exact PPR on 2,000 sampled users (validation stage)
-tools/sysmetrics.py    RQ2/RQ3: shuffle bytes and peak memory per run (Spark REST API + process memory)
-tools/fill_report.py   writes the ppr_exact and sysmetrics results into report/report.md
-tasks/                 one step-by-step task file per member
-report/                report sections written by the members
-tests/                 hand-checked unit tests
-reports/               generated tables for the report: data_profile.md, data_quality.json,
-                       split_stats.md, rating_distribution.csv, ratings_per_year.csv, ...
-results/<method>/<split>/<stage>/   recs, per_user metrics, metrics.json
-results/summary.csv    one line per run; not in git, rebuilt by tools/rebuild_summary.py
-```
+**Data and splits.** A like is a rating of 4.0 or more. `user_time`: per user, the last 20% of ratings
+are test and the 10% before them validation. `global_time`: the latest 20% of all ratings are test and
+the 10% before them validation. Tuning used 10% user samples (`*_10pct`); test runs used all users.
+Seed 612 everywhere. Details in Section 7.
 
-Every Parquet table uses the same columns: `user` and `item` (dense ids starting at 0),
-`rating`, `ts` (Unix seconds) and `like` (rating >= 4.0). `data/processed/users` and
-`data/processed/movies` map the dense ids back to `userId`, `movieId` and titles.
+**Chosen parameters** (`tools/chosen.json`, picked by NDCG@10 on the 10% validation pilot):
 
-## 5. Decisions, all of them in code (copy them into the report)
+| Method | Parameters |
+|---|---|
+| popularity | most-liked movies in training, none rated by the user |
+| exact kNN | cosine similarity, 100 neighbours |
+| MinHash-LSH | 256 hash functions, 128 bands, max bucket 2,000, exact cosine on the candidates, 100 neighbours |
+| Monte Carlo PPR | alpha 0.3, 2,500 walkers, 20 steps, beta 0.3, min visits 10 |
+| ALS (MLlib) | rank 128, alpha 1.0, reg 0.1, 10 iterations, likes as implicit feedback |
+
+**Evaluation.** k = 10; 1,000 bootstrap resamples of users for 95% intervals; paired bootstrap for
+differences between methods.
+
+**Machines.** Spark 4.0.1 in local mode, Python 3.11, all cores. Tuning and the popularity and kNN test
+runs: Windows, 4 CPUs, 8 GB driver memory. LSH, PPR and ALS test runs and all scalability, shuffle and
+memory runs: macOS 27.0.1 on Apple Silicon, 10 CPUs, 24 GB RAM, 14 GB driver memory (8 GB ran out of
+memory for LSH). The scalability runs used `--cores 1/2/4` and `--driver-memory 14g` in every run.
+Each run's machine and command are saved in its `metrics.json`.
+
+## 6. Results
+
+Final test NDCG@10 (95% intervals, precision, recall and coverage in `reports/results.md`):
+
+| Method | user_time | global_time |
+|---|---|---|
+| ALS | 0.1474 | 0.2221 |
+| exact kNN | 0.1367 | 0.2130 |
+| MinHash-LSH | 0.1366 | 0.2125 |
+| Monte Carlo PPR | 0.0985 | 0.1589 |
+| popularity | 0.0806 | 0.1438 |
+
+Scalability: `reports/growth.md`, `reports/sysmetrics.md`, `report/figures/`. PPR against exact PPR:
+`reports/ppr_exact.md`.
+
+## 7. Design decisions
 
 **Cleaning** (`src/ingest.py`). Every rule is counted in `reports/data_quality.json`, even when the
 count is 0:
@@ -133,55 +214,48 @@ parameters chosen on validation.
 - The evaluation rejects duplicate items, duplicate ranks and ranks outside 1..k. It warns when a
   method recommends a movie the user already rated.
 
-## 6. Adding your method
+## 8. Repository layout
 
-1. Copy `src/methods/_template.py` to `src/methods/<name>.py` (for example `lsh.py`).
-2. Implement `recommend(spark, train, k=10, **params)`. It takes the training DataFrame and returns
-   `(user, item, rank)` with rank 1..k. Never recommend an item the user rated in `train`, and
-   never read the validation or test files inside the method.
-3. Develop on the pilot: `python -m src.run --method <name> --split user_time_10pct --stage val --param n_hashes=128 --tag n128`
-4. Tune on `--stage val`, then run `--stage test` once on `user_time` and once on `global_time`.
+```
+src/common.py          constants (like threshold, split sizes, k, seed), paths, Spark session, user_sample
+src/ingest.py          raw CSV -> data/processed/{ratings,users,movies}
+src/split.py           data/processed/ratings -> data/splits/<split>/{train,val,test}
+src/evaluate.py        ground truth, Precision/Recall/NDCG@k, coverage, bootstrap intervals
+src/run.py             runs any method on a split and stage, then evaluates it
+src/methods/           one file per method: popularity, knn, lsh, ppr, als (+ _template.py);
+                       _shared.py holds the numpy index, batching and top-k code the last four share
+tools/run.ps1          Windows helper: sets JAVA_HOME/HADOOP_HOME and logs a run to logs\<name>.log
+tools/make_synthetic.py  fake data in the ml-20m format, for testing
+tools/member.py        group workflow: check / pilot / test / push for one member (Section 9)
+tools/rebuild_summary.py, verify_results.py, summarize.py, compare.py   tables and checks for the report
+tools/growth.py        RQ3: growth exponents, break-even size and 10x prediction from the scale runs
+tools/ppr_exact.py     RQ2: Monte Carlo PPR against exact PPR on 2,000 sampled users (validation stage)
+tools/sysmetrics.py    RQ2/RQ3: shuffle bytes and peak memory per run (Spark REST API + process memory)
+tools/fill_report.py   writes the ppr_exact and sysmetrics results into report/report.md
+tasks/                 one step-by-step task file per member
+report/                final report (report.md, report.pdf), member sections, figures
+tests/                 hand-checked unit tests
+reports/               generated tables for the report: data_profile.md, data_quality.json,
+                       split_stats.md, rating_distribution.csv, ratings_per_year.csv, ...
+results/<method>/<split>/<stage>/   recs, per_user metrics, metrics.json
+results/summary.csv    one line per run; not in git, rebuilt by tools/rebuild_summary.py
+```
 
-Results from all methods then go into `results/summary.csv` in the same format.
+Every Parquet table uses the same columns: `user` and `item` (dense ids starting at 0),
+`rating`, `ts` (Unix seconds) and `like` (rating >= 4.0). `data/processed/users` and
 
-## 7. Scalability runs (RQ3)
+## 9. Adding a method and group workflow
 
-- Use `common.user_sample(df, frac)` for the 10/25/50/100% user samples.
-- Use `--cores 1`, `--cores 2` and `--cores 4` with the same `--driver-memory` in every run.
-- `metrics.json` already records wall-clock time, Spark version, CPU count and platform.
-- Not built yet: shuffle bytes and peak memory per run. They can be read from the Spark REST API
-  while the application is running (`/api/v1/applications/<id>/stages` and `/executors`).
+Every method is one file in `src/methods/` with `recommend(spark, train, k=10, **params)`, which takes the
+training DataFrame and returns `(user, item, rank)` with rank 1..k (template: `src/methods/_template.py`).
+A method never recommends an item the user rated in training and never reads the validation or test files.
 
-## 8. Group workflow
-
-Tuning is done and the chosen parameters are fixed in `tools/chosen.json`. The remaining work (final test
-runs, scalability runs, report) is split between the four members: see `tasks/README.md` for who does
-what, the steps each member follows, and how the branches are merged.
+Each member worked from a task file in `tasks/` and the helper below; branches `member/<method>` were
+merged into `main`.
 
 ```bash
 python tools/member.py check <method>    # machine ready, data and splits identical to the group's
 python tools/member.py pilot <method>    # reproduces the group's validation numbers on the 10% pilot
 python tools/member.py test  <method>    # final test runs, once per split, chosen parameters only
-python tools/member.py push  <method>    # commits the member's own files, pushes branch member/<method>
-python tools/scale.py                    # the 30 scalability runs (one member, one machine; tasks/scale.md)
+python tools/member.py push  <method>    # commits the member's own files to branch member/<method>
 ```
-
-## Status
-
-Finished. On the real ml-20m files: ingest (20,000,263 ratings, 0 rows dropped), both splits, validation
-tuning of kNN, LSH, PPR and ALS on the 10% pilot, the final test runs of all five methods on `user_time` and
-`global_time` (`tools/verify_results.py`: all results comparable), paired comparisons, and the 30
-scalability runs on one machine.
-
-Final test NDCG@10 (95% intervals in `reports/results.md`):
-
-| Method | user_time | global_time |
-|---|---|---|
-| ALS | 0.1474 | 0.2221 |
-| exact kNN | 0.1367 | 0.2130 |
-| MinHash-LSH | 0.1366 | 0.2125 |
-| Monte Carlo PPR | 0.0985 | 0.1589 |
-| popularity | 0.0806 | 0.1438 |
-
-The report is `report/report.md` (sections in `report/`, figures in `report/figures/`). Tables:
-`reports/results.md`. Not measured: shuffle bytes and peak memory per run. `CHECKLIST.md` has the details.

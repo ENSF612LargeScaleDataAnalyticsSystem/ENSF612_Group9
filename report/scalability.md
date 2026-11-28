@@ -92,4 +92,5 @@ for time.
   power and kept awake: 62.36 s, with the same NDCG@10. Details are in `tasks/scale.md`.
 - The first 20 runs ran on battery and the last 10 on AC power; Low Power Mode was off on both, so the
   CPU speed is the same.
-- Not measured: shuffle bytes and peak memory per run.
+- Shuffle bytes and peak memory were measured afterwards in separate runs with the same settings
+  (`tools/sysmetrics.py`, `reports/sysmetrics.md`, Section 7.5 of the report).

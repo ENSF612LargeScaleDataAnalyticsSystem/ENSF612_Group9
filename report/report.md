@@ -805,15 +805,8 @@ Notes on the scalability runs:
 
 ## Appendix E. Reproducing the experiments
 
-The repository README gives full instructions. In short, with Python 3.11, Java 17 and `ml-20m` unzipped to
-`data/raw/ml-20m/`:
-
-```
-pip install -r requirements.txt && python -m pytest -q
-python -m src.ingest && python -m src.split
-python -m src.run --method <popularity|knn|lsh|ppr|als> --split user_time_10pct --stage val --param key=value
-python tools/member.py test <method>              # test stage with tools/chosen.json, once per split
-python tools/compare.py <run A> <run B>           # paired bootstrap
-python tools/scale.py; python tools/growth.py     # scalability runs and growth fits
-python tools/lsh_recall.py; python tools/ppr_exact.py; python tools/sysmetrics.py
-```
+The repository README gives the required packages, the commands for every experiment in this report and
+the full configuration. In short: install the packages in `requirements.txt` (Python 3.11, Java 17),
+unzip `ml-20m` to `data/raw/ml-20m/`, run the ingest and split steps, then the test runs with the
+parameters in `tools/chosen.json`, the paired comparisons, the 30 scalability runs, and the LSH-recall,
+exact-PPR and shuffle/memory tools. Every run saves its command, parameters and machine in `metrics.json`.
